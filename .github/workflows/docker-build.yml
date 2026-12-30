@@ -1,0 +1,238 @@
+name: Docker build
+
+# Reusable: builds each platform on a native runner (no QEMU), pushes by digest,
+# then publishes one multi-arch manifest per tag.
+#
+# Tags: sha-<7>, <branch>, pr-<n>, <x.y.z> and <x.y>, latest (default branch), dev (develop).
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Image name without registry. Defaults to the repository name.
+        type: string
+        default: ""
+      registry:
+        description: Registry host, for example ghcr.io or docker.io.
+        type: string
+        default: ghcr.io
+      context:
+        description: Build context.
+        type: string
+        default: "."
+      dockerfile:
+        description: Path to the Dockerfile. Defaults to <context>/Dockerfile.
+        type: string
+        default: ""
+      target:
+        description: Build stage to build.
+        type: string
+        default: ""
+      platforms:
+        description: Comma-separated list, linux/amd64 and linux/arm64 are supported.
+        type: string
+        default: linux/amd64,linux/arm64
+      build-args:
+        description: Build arguments, one KEY=value per line. Not for secrets.
+        type: string
+        default: ""
+      push:
+        description: Push the image. Pull requests never push.
+        type: boolean
+        default: true
+      ref:
+        description: Git ref to build. Defaults to the ref that triggered the caller.
+        type: string
+        default: ""
+      version:
+        description: Version to tag, for example 1.2.3. Defaults to the pushed git tag, if any.
+        type: string
+        default: ""
+    secrets:
+      registry-username:
+        description: Registry user. Defaults to the workflow actor (enough for ghcr.io).
+        required: false
+      registry-password:
+        description: Registry password or token. Defaults to GITHUB_TOKEN (enough for ghcr.io).
+        required: false
+    outputs:
+      image:
+        description: Full image name without tag.
+        value: ${{ jobs.prepare.outputs.image }}
+      digest:
+        description: Digest of the multi-arch manifest. Empty when nothing was pushed.
+        value: ${{ jobs.publish.outputs.digest }}
+      tags:
+        description: Pushed image references, one per line. Empty when nothing was pushed.
+        value: ${{ jobs.publish.outputs.tags }}
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.plan.outputs.image }}
+      slug: ${{ steps.plan.outputs.slug }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      push: ${{ steps.plan.outputs.push }}
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - id: plan
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE: ${{ inputs.image || github.repository }}
+          PLATFORMS: ${{ inputs.platforms }}
+          PUSH: ${{ inputs.push && github.event_name != 'pull_request' }}
+        run: |
+          image=$(printf '%s/%s' "$REGISTRY" "$IMAGE" | tr '[:upper:]' '[:lower:]')
+          matrix=$(jq -cn --arg platforms "$PLATFORMS" '
+            {"linux/amd64": "ubuntu-24.04", "linux/arm64": "ubuntu-24.04-arm"} as $runners
+            | $platforms | split(",") | map(gsub("\\s"; "")) | map(select(. != ""))
+            | map({platform: ., arch: split("/")[1],
+                   runner: ($runners[.] // error("unsupported platform: " + .))})
+            | if length == 0 then error("platforms is empty") else {include: .} end')
+          {
+            echo "image=$image"
+            echo "slug=$(printf '%s' "$image" | tr -c 'a-z0-9' '-')"
+            echo "matrix=$matrix"
+            echo "push=$PUSH"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - if: needs.prepare.outputs.push == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ inputs.registry }}
+          username: ${{ secrets.registry-username || github.actor }}
+          password: ${{ secrets.registry-password || github.token }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ needs.prepare.outputs.image }}
+          labels: |
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          target: ${{ inputs.target }}
+          platforms: ${{ matrix.platform }}
+          build-args: ${{ inputs.build-args }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: ${{ needs.prepare.outputs.push == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.prepare.outputs.image) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=${{ needs.prepare.outputs.slug }}-${{ inputs.target }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ needs.prepare.outputs.slug }}-${{ inputs.target }}-${{ matrix.arch }}
+
+      - if: needs.prepare.outputs.push == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - if: needs.prepare.outputs.push == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ needs.prepare.outputs.slug }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: publish manifest
+    needs: [prepare, build]
+    if: needs.prepare.outputs.push == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+      tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-${{ needs.prepare.outputs.slug }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ inputs.registry }}
+          username: ${{ secrets.registry-username || github.actor }}
+          password: ${{ secrets.registry-password || github.token }}
+
+      - id: short
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: echo "sha=${SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ needs.prepare.outputs.image }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=sha-${{ steps.short.outputs.sha }}
+            type=ref,event=branch
+            type=semver,pattern={{version}},value=${{ inputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/develop' }}
+
+      - id: manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          args=()
+          while IFS= read -r tag; do [ -n "$tag" ] && args+=(--tag "$tag"); done <<< "$TAGS"
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}"
+          first=$(head -n1 <<< "$TAGS")
+          digest=$(docker buildx imagetools inspect "$first" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Published \`$IMAGE\`"
+            echo
+            echo "Digest: \`$digest\`"
+            echo
+            sed 's/.*/- `&`/' <<< "$TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,220 @@
+name: Release
+
+# Reusable: picks the next version, writes it to the version files, commits,
+# tags vX.Y.Z and creates a GitHub release with generated notes.
+#
+# Tags pushed with GITHUB_TOKEN do not start other workflows, so chain the image
+# and package jobs with `needs` and pass them the outputs below.
+
+on:
+  workflow_call:
+    inputs:
+      bump:
+        description: auto (from Conventional Commits), patch, minor or major.
+        type: string
+        default: auto
+      version:
+        description: Exact version to release, for example 1.0.0 or 1.0.0-rc.1. Overrides bump.
+        type: string
+        default: ""
+      version-files:
+        description: >-
+          Space-separated Cargo.toml, pyproject.toml or *.json files to update. "auto" takes the ones
+          at the repository root, "none" releases from tags only.
+        type: string
+        default: auto
+      major-tag:
+        description: Also move the vX tag to this release. Meant for repositories of actions.
+        type: boolean
+        default: false
+      dry-run:
+        description: Only report the next version.
+        type: boolean
+        default: false
+    outputs:
+      version:
+        description: Released version without the v prefix.
+        value: ${{ jobs.release.outputs.version }}
+      tag:
+        description: Git tag of the release.
+        value: ${{ jobs.release.outputs.tag }}
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - if: github.ref_type != 'branch'
+        run: |
+          echo "::error::Run the release from a branch."
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - id: bump
+        name: Pick and write the version
+        shell: python
+        env:
+          BUMP: ${{ inputs.bump }}
+          VERSION: ${{ inputs.version }}
+          VERSION_FILES: ${{ inputs.version-files }}
+        run: |
+          import json, os, re, subprocess, sys
+          from pathlib import Path
+
+          SEMVER = re.compile(r"(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?")
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+          def toml_section(text):
+              """Span of the table that holds the package version."""
+              for table in ("package", "workspace.package", "project"):
+                  match = re.search(rf"(?ms)^\[{re.escape(table)}\][^\n]*\n.*?(?=^\[|\Z)", text)
+                  if match and re.search(r'(?m)^version\s*=\s*"', match.group()):
+                      return match
+              return None
+
+          def read_version(path):
+              text = path.read_text()
+              if path.suffix == ".json":
+                  return json.loads(text).get("version")
+              section = toml_section(text)
+              return section and re.search(r'(?m)^version\s*=\s*"([^"]+)"', section.group()).group(1)
+
+          def write_version(path, old, new):
+              """Update the file and its lock file. Returns the changed paths."""
+              text, changed = path.read_text(), [path]
+              if path.suffix == ".json":
+                  path.write_text(re.sub(rf'("version"\s*:\s*"){re.escape(old)}"', rf'\g<1>{new}"', text, count=1))
+                  lock = path.with_name("package-lock.json")
+                  if path.name == "package.json" and lock.exists():
+                      data = json.loads(lock.read_text())
+                      data["version"] = new
+                      if "" in data.get("packages", {}):
+                          data["packages"][""]["version"] = new
+                      lock.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+                      changed.append(lock)
+                  return changed
+              section = toml_section(text)
+              body = re.sub(r'(?m)^(version\s*=\s*")[^"]+"', rf'\g<1>{new}"', section.group(), count=1)
+              path.write_text(text[: section.start()] + body + text[section.end():])
+              lock = path.with_name("Cargo.lock" if path.name == "Cargo.toml" else "uv.lock")
+              if lock.exists():
+                  # Only local packages on the old version. In a workspace they may have any name.
+                  norm = lambda name: re.sub(r"[-_.]+", "-", name).lower()
+                  own = re.search(r'(?m)^name\s*=\s*"([^"]+)"', section.group())
+                  entry = re.compile(
+                      rf'(?m)^(\[\[package\]\]\nname = "([^"]+)"\nversion = "){re.escape(old)}"'
+                      r'(?!\nsource = (?:"|\{ (?:registry|git|url)))')
+                  lock.write_text(entry.sub(
+                      lambda m: f'{m[1]}{new}"' if not own or norm(m[2]) == norm(own[1]) else m[0],
+                      lock.read_text()))
+                  changed.append(lock)
+              return changed
+
+          choice = os.environ["VERSION_FILES"].strip()
+          if choice == "none":
+              files = []
+          elif choice == "auto":
+              files = [p for p in map(Path, ("Cargo.toml", "package.json", "pyproject.toml"))
+                       if p.exists() and read_version(p)]
+          else:
+              files = [Path(p) for p in choice.split()]
+          current = {}
+          for path in files:
+              if not path.is_file():
+                  fail(f"{path} does not exist")
+              current[path] = read_version(path) or fail(f"No version found in {path}")
+
+          tags = [t[1:] for t in git("tag", "--list", "v*", "--merged", "HEAD").split()
+                  if (m := SEMVER.fullmatch(t[1:])) and not m.group(4)]
+          last = max(tags, key=lambda t: tuple(map(int, t.split("."))), default=None)
+          log = git("log", "--format=%B%x00", *([f"v{last}..HEAD"] if last else []))
+          commits = [c.strip() for c in log.split("\0") if c.strip()]
+
+          bump, version = os.environ["BUMP"], os.environ["VERSION"].strip().removeprefix("v")
+          if version:
+              if not SEMVER.fullmatch(version):
+                  fail(f"{version} is not a semantic version")
+          elif last is None:
+              # First release: keep the version that the project already declares.
+              version = next(iter(current.values()), "0.1.0")
+              if not SEMVER.fullmatch(version):
+                  fail(f"{version} is not a semantic version, pass version explicitly")
+          else:
+              if not commits:
+                  fail(f"No commits since v{last}")
+              major, minor, patch = map(int, last.split("."))
+              if bump == "auto":
+                  subjects = [c.splitlines()[0] for c in commits]
+                  if any(re.match(r"\w+(\([^)]*\))?!:", s) for s in subjects) or any(
+                          re.search(r"(?m)^BREAKING[ -]CHANGE: ", c) for c in commits):
+                      # Before 1.0.0 a breaking change raises the minor version.
+                      bump = "major" if major else "minor"
+                  elif any(re.match(r"feat(\([^)]*\))?:", s) for s in subjects):
+                      bump = "minor"
+                  else:
+                      bump = "patch"
+              if bump == "major":
+                  version = f"{major + 1}.0.0"
+              elif bump == "minor":
+                  version = f"{major}.{minor + 1}.0"
+              elif bump == "patch":
+                  version = f"{major}.{minor}.{patch + 1}"
+              else:
+                  fail(f"Unknown bump: {bump}")
+
+          if git("tag", "--list", f"v{version}").strip():
+              fail(f"Tag v{version} already exists")
+
+          changed = [str(p) for path, old in current.items() if old != version
+                     for p in write_version(path, old, version)]
+          if changed:
+              git("add", "--", *changed)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"version={version}\ntag=v{version}", file=out)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(f"Version: `{last or 'none'}` → `{version}`\n\nFiles: {', '.join(changed) or 'none'}", file=out)
+
+      - if: ${{ !inputs.dry-run }}
+        name: Commit, tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.bump.outputs.tag }}
+          BRANCH: ${{ github.ref_name }}
+          MAJOR_TAG: ${{ inputs.major-tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --cached --quiet; then git commit -m "chore(release): $TAG"; fi
+          git tag -a "$TAG" -m "$TAG"
+          refs=("HEAD:refs/heads/$BRANCH" "refs/tags/$TAG")
+          flags=()
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease)
+          elif [ "$MAJOR_TAG" = true ]; then
+            git tag -f "${TAG%%.*}" "$TAG^{commit}"
+            refs+=("+refs/tags/${TAG%%.*}")
+          fi
+          git push --atomic origin "${refs[@]}"
+          gh release create "$TAG" --verify-tag --generate-notes "${flags[@]}"

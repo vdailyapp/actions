@@ -1,0 +1,27 @@
+name: Release this repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Part of the version to raise
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+      version:
+        description: Exact version, overrides bump
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+    with:
+      bump: ${{ inputs.bump }}
+      version: ${{ inputs.version }}
+      version-files: none
+      major-tag: true

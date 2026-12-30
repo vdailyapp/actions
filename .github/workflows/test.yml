@@ -1,0 +1,58 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker://rhysd/actionlint:1.7.12
+        with:
+          args: -color
+      - run: python3 tests/test_release.py
+
+  docker:
+    uses: ./.github/workflows/docker-build.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      context: tests/docker
+      push: false
+
+  release:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+    with:
+      version-files: none
+      dry-run: true
+
+  publish:
+    strategy:
+      fail-fast: false
+      matrix:
+        ecosystem: [npm, cargo, pypi]
+    uses: ./.github/workflows/publish-package.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      ecosystem: ${{ matrix.ecosystem }}
+      working-directory: tests/${{ matrix.ecosystem }}
+      dry-run: true

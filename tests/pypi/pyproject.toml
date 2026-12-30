@@ -1,0 +1,9 @@
+[project]
+name = "actions-fixture"
+version = "0.0.1"
+description = "Test fixture, never published"
+requires-python = ">=3.10"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

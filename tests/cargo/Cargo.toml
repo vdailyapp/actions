@@ -1,0 +1,7 @@
+[package]
+name = "vdailyapp-actions-fixture"
+version = "0.0.1"
+edition = "2021"
+description = "Test fixture, never published"
+license = "MIT"
+repository = "https://github.com/vdailyapp/actions"
